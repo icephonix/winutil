@@ -1,135 +1,286 @@
-Function Install-WinUtilProgramWinget {
-    <#
-    .SYNOPSIS
-    Runs the designated action on the provided programs using Winget
+Function Get-WinUtilPowerShellVersion {
+    param ([string]$Path)
+    & $Path -NoLogo -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
+}
 
-    .PARAMETER Programs
-    A list of programs to process
+Function Get-WinUtilPowerShellArchitecture {
+    param ([string]$Path)
+    & $Path -NoLogo -NoProfile -Command '[System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()'
+}
 
-    .PARAMETER action
-    The action to perform on the programs, can be either 'Install' or 'Uninstall'
-
-    .NOTES
-    The triple quotes are required any time you need a " in a normal script block.
-    The winget Return codes are documented here: https://github.com/microsoft/winget-cli/blob/master/doc/windows/package-actionr/winget/returnCodes.md
-    #>
-
-    param(
-        [Parameter(Mandatory, Position=0)]$Programs,
-
-        [Parameter(Mandatory, Position=1)]
-        [ValidateSet("Install", "Uninstall")]
-        [String]$Action
-    )
-
-    Function Invoke-Winget {
-    <#
-    .SYNOPSIS
-    Invokes the winget.exe with the provided arguments and return the exit code
-
-    .PARAMETER wingetId
-    The Id of the Program that Winget should Install/Uninstall
-
-    .NOTES
-    Invoke Winget uses the public variable $Action defined outside the function to determine if a Program should be installed or removed
-    #>
-        param (
-            [string]$wingetId
-        )
-
-        $commonArguments = "--id $wingetId --silent"
-        $arguments = if ($Action -eq "Install") {
-            "install $commonArguments --accept-source-agreements --accept-package-agreements --source winget"
-        } else {
-            "uninstall $commonArguments --source winget"
-        }
-
-        $processParams = @{
-            FilePath = "winget"
-            ArgumentList = $arguments
-            Wait = $true
-            PassThru = $true
-            NoNewWindow = $true
-        }
-
-        return (Start-Process @processParams).ExitCode
-    }
-
-    Function Invoke-Install {
-    <#
-    .SYNOPSIS
-    Contains the Install Logic and return code handling from winget
-
-    .PARAMETER Program
-    The Winget ID of the Program that should be installed
-    #>
-        param (
-            [string]$Program
-        )
-        $status = Invoke-Winget -wingetId $Program
-        if ($status -eq 0) {
-            Write-Host "$($Program) installed successfully."
-            return $true
-        } elseif ($status -eq -1978335189) {
-            Write-Host "$($Program) No applicable update found"
-            return $true
-        }
-
-        Write-Host "Failed to install $($Program)."
+Function Test-WinUtilPowerShellMSIUpgradeAllowed {
+    # WinGet has no structured pin-list output, and list filters are not honored by all versions.
+    # Conservatively leave upgrades to WinGet whenever any pins exist or the check fails.
+    try {
+        $pinOutput = @(& winget pin list --accept-source-agreements --disable-interactivity 2>&1)
+        if ($LASTEXITCODE -ne 0 -or $pinOutput.Count -eq 0) { return $false }
+        $text = $pinOutput -join "`n"
+        $text = $text -replace '\x1B\[[0-9;]*[A-Za-z]', ''
+        return $text -notmatch '(?m)^\s*-{3,}\s*$'
+    } catch {
         return $false
     }
+}
 
-    Function Invoke-Uninstall {
-        <#
-        .SYNOPSIS
-        Contains the Uninstall Logic and return code handling from winget
+Function Update-WinUtilPowerShellMSI {
+    $candidates = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*","HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.WindowsInstaller -eq 1 -and
+            $_.DisplayName -match '^PowerShell\s+7(?:\.\d+){0,3}(?:-(?:x64|x86|arm64))?(?:\s|$)' -and
+            $_.DisplayName -notmatch "preview|daily"
+        }
+    $locations = @()
+    foreach ($candidate in $candidates) {
+        $location = $candidate.InstallLocation
+        if (-not $location) {
+            # The official MSI registers its location here, not in the uninstall record.
+            $registration = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\PowerShellCore\InstalledVersions\*","HKLM:\SOFTWARE\WOW6432Node\Microsoft\PowerShellCore\InstalledVersions\*" -ErrorAction SilentlyContinue |
+                Where-Object { $_.ProductCode -and $_.ProductCode -eq $candidate.PSChildName } |
+                Select-Object -First 1
+            $location = $registration.InstallLocation
+        }
+        if ($location -and (Test-Path -LiteralPath (Join-Path $location "pwsh.exe"))) {
+            $location = ([string]$location).TrimEnd([char[]]'\/')
+            if ($locations -notcontains $location) { $locations += $location }
+        }
+    }
 
-        .PARAMETER Program
-        The Winget ID of the Program that should be uninstalled
-        #>
-        param (
-            [string]$Program
-        )
+    if ($locations.Count -eq 0) {
+        return [pscustomobject]@{
+            Outcome = "NotInstalled"
+            Detail = "PowerShell is not installed through MSI"
+        }
+    }
+
+    if ($locations.Count -gt 1) {
+        $detail = "Multiple stable PowerShell MSI installations detected; upgrade each installation manually. No direct MSI upgrade was attempted."
+        Write-WinUtilLog -Level "ERROR" -Component "Package" -Message $detail
+        return [pscustomobject]@{ Outcome = "Failed"; ExitCode = -1; Detail = $detail }
+    }
+    $msi = [pscustomobject]@{ InstallLocation = $locations[0] }
+
+    if (-not (Test-WinUtilPowerShellMSIUpgradeAllowed)) {
+        Write-WinUtilLog -Component "Package" -Message "Skipping direct PowerShell MSI upgrade: WinGet pins exist or their state could not be verified."
+        return [pscustomobject]@{
+            Outcome = "Skipped"
+            Detail = "WinGet pins exist or their state could not be verified; MSI upgrade skipped"
+        }
+    }
+
+    try {
+        $installed = Get-WinUtilPowerShellVersion (Join-Path $msi.InstallLocation "pwsh.exe")
+        $release = Invoke-RestMethod "https://api.github.com/repos/PowerShell/PowerShell/releases/latest" -TimeoutSec 30
+        $latest = ([string]$release.tag_name).TrimStart("v")
+
+        if ([version]$installed -ge [version]$latest) {
+            Write-WinUtilLog -Component "Package" -Message "PowerShell is already current ($installed)"
+            return [pscustomobject]@{
+                Outcome = "Skipped"
+                Detail = "PowerShell is already current"
+            }
+        }
+
+        $arch = ([string](Get-WinUtilPowerShellArchitecture (Join-Path $msi.InstallLocation "pwsh.exe"))).Trim().ToLowerInvariant()
+        if ($arch -notin @("x64", "x86", "arm64")) {
+            throw "Unsupported installed PowerShell architecture: $arch"
+        }
+        $asset = $release.assets |
+            Where-Object { $_.name -match "^PowerShell-.*-win-$arch\.msi$" } |
+            Select-Object -First 1
+
+        if (-not $asset) {
+            throw "No PowerShell MSI found for $arch"
+        }
+
+        $msiPath = Join-Path $env:TEMP "PowerShell-$arch-$([guid]::NewGuid()).msi"
 
         try {
-            $status = Invoke-Winget -wingetId $Program
-            if ($status -eq 0) {
-                Write-Host "$($Program) uninstalled successfully."
-                return $true
-            } else {
-                Write-Host "Failed to uninstall $($Program)."
-                return $false
+            Invoke-WebRequest $asset.browser_download_url -OutFile $msiPath -UseBasicParsing -TimeoutSec 300
+
+            if ($asset.digest) {
+                $hash = (Get-FileHash -LiteralPath $msiPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($hash -ne $asset.digest.Replace("sha256:", "").ToLowerInvariant()) {
+                    throw "PowerShell MSI SHA256 verification failed"
+                }
             }
-        } catch {
-            Write-Host "Failed to uninstall $($Program) due to an error: $_"
-            return $false
+
+            $signature = Get-AuthenticodeSignature -LiteralPath $msiPath
+            if (
+                $signature.Status -ne "Valid" -or
+                -not $signature.SignerCertificate -or
+                $signature.SignerCertificate.Subject -notmatch '(^|,\s*)CN=Microsoft Corporation(,|$)'
+            ) {
+                throw "PowerShell MSI signature verification failed"
+            }
+
+            $install = Start-Process msiexec.exe -ArgumentList "/i `"$msiPath`" /qn /norestart" -Wait -PassThru
+
+            if ($install.ExitCode -notin @(0,3010,1641)) {
+                throw "PowerShell MSI installation failed with exit code $($install.ExitCode)"
+            }
+
+            $detail = switch ($install.ExitCode) {
+                3010 { "PowerShell MSI upgrade succeeded; a restart is required to finish" }
+                1641 { "PowerShell MSI upgrade succeeded; the installer started a restart" }
+                default { "PowerShell MSI upgrade succeeded" }
+            }
+            Write-WinUtilLog -Component "Package" -Message "$detail (exit code $($install.ExitCode))"
+            if ($install.ExitCode -in @(3010, 1641)) { Write-Host $detail }
+
+            return [pscustomobject]@{
+                Outcome = "Succeeded"
+                ExitCode = $install.ExitCode
+                Detail = $detail
+            }
+        }
+        finally {
+            Remove-Item -LiteralPath $msiPath -Force -ErrorAction SilentlyContinue
         }
     }
+    catch {
+        Write-WinUtilLog -Level "ERROR" -Component "Package" -Message "PowerShell MSI upgrade failed: $($_.Exception.Message)"
 
-    $count = $Programs.Count
-    $failedPackages = @()
-
-    Write-Host "==========================================="
-    Write-Host "--    Configuring winget packages       ---"
-    Write-Host "==========================================="
-
-    for ($i = 0; $i -lt $count; $i++) {
-        $Program = $Programs[$i]
-        $result = $false
-        Set-WinUtilProgressBar -label "$Action $($Program)" -percent ($i / $count * 100)
-        Invoke-WPFUIThread -ScriptBlock{ Set-WinUtilTaskbaritem -value ($i / $count)}
-
-        $result = switch ($Action) {
-            "Install" {Invoke-Install -Program $Program}
-            "Uninstall" {Invoke-Uninstall -Program $Program}
-            default {throw "[Install-WinUtilProgramWinget] Invalid action: $Action"}
-        }
-
-        if (-not $result) {
-            $failedPackages += $Program
+        return [pscustomobject]@{
+            Outcome = "Failed"
+            ExitCode = -1
+            Detail = "PowerShell MSI upgrade failed: $($_.Exception.Message)"
         }
     }
+}
 
-    Set-WinUtilProgressBar -label "$($Action)ation done" -percent 100
-    return $failedPackages
+Function Install-WinUtilProgramWinget {
+    <#
+
+    .SYNOPSIS
+        Installs or uninstalls packages with WinGet and reports the outcome of each one
+
+    .DESCRIPTION
+        Emits one result object per package so the caller can tell what actually happened
+        rather than assuming the run succeeded.
+
+        Runs one winget command per package so a failure names the package that failed rather
+        than the whole batch. Progress moves per package: winget hides its own progress bar once
+        its output is redirected, so there is nothing to report from inside a single install.
+
+    #>
+    param (
+        [Parameter(Mandatory=$true)]
+        [ValidateSet("Install", "Uninstall", "Upgrade")]
+        [string]$Action,
+
+        [Parameter(Mandatory=$true)]
+        [string[]]$Programs
+    )
+
+    # APPINSTALLER_CLI_ERROR_ADMIN_CONTEXT_ACTION_PROHIBITED. WinGet refuses to act on a package
+    # that was installed in user scope while it is running elevated, and WinUtil is always
+    # elevated, so every per-user app answers this and nothing happens.
+    $adminContextProhibited = -1978335107
+
+    # WinGet reports "there was nothing to do" through the exit code rather than as success
+    $nothingToDo = @{
+        -1978335135 = "already installed"
+        -1978335189 = "no applicable update"
+    }
+
+    # The installer worked and wants a restart to finish. Windows reports that as its own exit
+    # code rather than as zero, and treating it as a failure marks working installs as broken.
+    $rebootExitCodes = @{
+        3010 = "installed, a restart is needed to finish"
+        1641 = "installed, the installer started a restart"
+        -1978334967 = "installed, a restart is needed to finish"
+        -1978334965 = "installed, the installer started a restart"
+    }
+
+    foreach ($program in $Programs) {
+        if ([string]::IsNullOrWhiteSpace($program) -or $program -eq "na") {
+            continue
+        }
+
+        $upgradeAll = $Action -eq "Upgrade" -and $program -eq "all"
+
+        if (($Action -in @("Install", "Upgrade") -and $program -eq "Microsoft.PowerShell") -or $upgradeAll) {
+            $result = Update-WinUtilPowerShellMSI
+
+            if ($result.Outcome -ne "NotInstalled") {
+                [pscustomobject]@{
+                    Package  = "Microsoft.PowerShell"
+                    Manager  = "msi"
+                    Action   = $Action
+                    ExitCode = $result.ExitCode
+                    Outcome  = $result.Outcome
+                    Detail   = $result.Detail
+                }
+
+                # Upgrade All must still update the other packages after reporting the MSI outcome.
+                if (-not $upgradeAll) { continue }
+            }
+        }
+
+        $source = if ($upgradeAll) { "all configured sources" } else { "winget" }
+
+        if (-not $upgradeAll -and $program.StartsWith("msstore:", [System.StringComparison]::OrdinalIgnoreCase)) {
+            $source = "msstore"
+            $program = $program.Substring("msstore:".Length)
+        }
+
+        Write-WinUtilLog -Component "Package" -Message "$Action winget package: $program (source: $source)"
+
+        $outcome = "Failed"
+        $detail = "no result"
+        $exitCode = -1
+
+        $arguments = switch ($Action) {
+            "Uninstall" {
+                @("uninstall", "--id", $program, "--source", $source, "--silent")
+            }
+            "Upgrade" {
+                if ($upgradeAll) {
+                    @("upgrade", "--all", "--accept-package-agreements", "--accept-source-agreements", "--include-unknown", "--silent")
+                } else {
+                    @("upgrade", "--id", $program, "--accept-package-agreements", "--accept-source-agreements", "--source", $source, "--include-unknown", "--silent")
+                }
+            }
+            default {
+                @("install", "--id", $program, "--accept-package-agreements", "--accept-source-agreements", "--source", $source, "--silent")
+            }
+        }
+
+        $process = Start-Process -FilePath winget -ArgumentList $arguments -NoNewWindow -Wait -PassThru
+        $exitCode = $process.ExitCode
+
+        if ($exitCode -eq 0) {
+            $outcome = "Succeeded"
+            $detail = "exit code 0"
+        } elseif ($rebootExitCodes.ContainsKey($exitCode)) {
+            $outcome = "Succeeded"
+            $detail = $rebootExitCodes[$exitCode]
+        } elseif ($nothingToDo.ContainsKey($exitCode)) {
+            $outcome = "Skipped"
+            $detail = $nothingToDo[$exitCode]
+        } elseif ($exitCode -eq $adminContextProhibited) {
+            $outcome = "Skipped"
+            $detail = switch ($Action) {
+                "Install" { "already installed for the current user; elevated WinUtil cannot update it" }
+                "Upgrade" { "not upgraded; installed for the current user and elevated WinUtil cannot modify it" }
+                "Uninstall" { "remains installed for the current user; elevated WinUtil cannot uninstall it" }
+            }
+        } else {
+            $outcome = "Failed"
+            $detail = "WinGet reported 0x{0:X8}. See https://learn.microsoft.com/windows/package-manager/winget/returnCodes" -f $exitCode
+        }
+
+        $level = if ($outcome -eq "Failed") { "ERROR" } else { "INFO" }
+
+        Write-WinUtilLog -Level $level -Component "Package" -Message "$Action winget package $($outcome.ToLowerInvariant()): $program ($detail)"
+
+        [pscustomobject]@{
+            Package  = $program
+            Manager  = "winget"
+            Action   = $Action
+            ExitCode = $exitCode
+            Outcome  = $outcome
+            Detail   = $detail
+        }
+    }
 }

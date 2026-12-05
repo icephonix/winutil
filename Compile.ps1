@@ -1,130 +1,58 @@
 param (
-    [switch]$Run,
-    [string]$Arguments
+    [switch]$Run
 )
 
-if ((Get-Item ".\winutil.ps1" -ErrorAction SilentlyContinue).IsReadOnly) {
-    Remove-Item ".\winutil.ps1" -Force
-}
-
 $OFS = "`r`n"
-$scriptname = "winutil.ps1"
-$workingdir = $PSScriptRoot
 
 # Variable to sync between runspaces
 $sync = [Hashtable]::Synchronized(@{})
 $sync.configs = @{}
 
-function Update-Progress {
-    param (
-        [Parameter(Mandatory, position=0)]
-        [string]$StatusMessage,
+$script = (Get-Content -Path scripts\start.ps1) -replace '#{replaceme}', (Get-Date -Format 'yy.MM.dd')
+$isLocalCompile = -not [string]::Equals($env:GITHUB_ACTIONS, "true", [StringComparison]::OrdinalIgnoreCase)
+$script = $script -replace '#{islocalcompile}', $isLocalCompile.ToString().ToLowerInvariant()
 
-        [Parameter(Mandatory, position=1)]
-        [ValidateRange(0,100)]
-        [int]$Percent,
-
-        [Parameter(position=2)]
-        [string]$Activity = "Compiling"
-    )
-
-    Write-Progress -Activity $Activity -Status $StatusMessage -PercentComplete $Percent
+$script += Get-ChildItem -Path functions -Recurse -File | ForEach-Object {
+    Get-Content -Path $_.FullName -Raw
 }
 
-Update-Progress "Pre-req: Running Preprocessor..." 0
+Get-ChildItem config -File -Filter *.json | ForEach-Object {
+    $obj = Get-Content -Path $_.FullName -Raw | ConvertFrom-Json
 
-# Dot source the 'Invoke-Preprocessing' Function from 'tools/Invoke-Preprocessing.ps1' Script
-$preprocessingFilePath = ".\tools\Invoke-Preprocessing.ps1"
-. $preprocessingFilePath
-
-$excludedFiles = @()
-
-# Add directories only if they exist
-if (Test-Path '.\.git\') { $excludedFiles += '.\.git\' }
-if (Test-Path '.\binary\') { $excludedFiles += '.\binary\' }
-
-# Add files that should always be excluded
-$excludedFiles += @(
-    '.\.gitignore',
-    '.\.gitattributes',
-    '.\.github\CODEOWNERS',
-    '.\LICENSE',
-    "$preprocessingFilePath",
-    '*.png',
-    '.\.preprocessor_hashes.json'
-)
-
-$msg = "Pre-req: Code Formatting"
-Invoke-Preprocessing -WorkingDir "$workingdir" -ExcludedFiles $excludedFiles -ProgressStatusMessage $msg
-
-# Create the script in memory.
-Update-Progress "Pre-req: Allocating Memory" 0
-$script_content = [System.Collections.Generic.List[string]]::new()
-
-Update-Progress "Adding: Version" 10
-$script_content.Add($(Get-Content "scripts\start.ps1").replace('#{replaceme}',"$(Get-Date -Format yy.MM.dd)"))
-
-Update-Progress "Adding: Functions" 20
-Get-ChildItem "functions" -Recurse -File | ForEach-Object {
-    $script_content.Add($(Get-Content $psitem.FullName))
-    }
-Update-Progress "Adding: Config *.json" 40
-Get-ChildItem "config" | Where-Object {$psitem.extension -eq ".json"} | ForEach-Object {
-    $json = (Get-Content $psitem.FullName -Raw)
-    $jsonAsObject = $json | ConvertFrom-Json
-
-    # Add 'WPFInstall' as a prefix to every entry-name in 'applications.json' file
-    if ($psitem.Name -eq "applications.json") {
-        foreach ($appEntryName in $jsonAsObject.PSObject.Properties.Name) {
-            $appEntryContent = $jsonAsObject.$appEntryName
-            $jsonAsObject.PSObject.Properties.Remove($appEntryName)
-            $jsonAsObject | Add-Member -MemberType NoteProperty -Name "WPFInstall$appEntryName" -Value $appEntryContent
+    if ($_.Name -eq "applications.json") {
+        $fixed = [ordered]@{}
+        foreach ($p in $obj.PSObject.Properties) {
+            $fixed["WPFInstall$($p.Name)"] = $p.Value
         }
+        $obj = [pscustomobject]$fixed
     }
 
-    # Line 90 requires no whitespace inside the here-strings, to keep formatting of the JSON in the final script.
-    $json = @"
-$($jsonAsObject | ConvertTo-Json -Depth 3)
-"@
+    $json = $obj | ConvertTo-Json -Depth 10
 
-    $sync.configs.$($psitem.BaseName) = $json | ConvertFrom-Json
-    $script_content.Add($(Write-Output "`$sync.configs.$($psitem.BaseName) = @'`r`n$json`r`n'@ `| ConvertFrom-Json" ))
+    $sync.configs[$_.BaseName] = $obj
+    $script += "`$sync.configs.$($_.BaseName) = @'`r`n$json`r`n'@ | ConvertFrom-Json"
 }
 
-# Read the entire XAML file as a single string, preserving line breaks
-$xaml = Get-Content "$workingdir\xaml\inputXML.xaml" -Raw
-
-Update-Progress "Adding: Xaml " 90
-
-# Add the XAML content to $script_content using a here-string
-$script_content.Add(@"
-`$inputXML = @'
-$xaml
-'@
-"@)
-
-$script_content.Add($(Get-Content "scripts\main.ps1"))
-
-Update-Progress "Removing temporary files" 99
-Remove-Item "xaml\inputApp.xaml" -ErrorAction SilentlyContinue
-Remove-Item "xaml\inputTweaks.xaml" -ErrorAction SilentlyContinue
-Remove-Item "xaml\inputFeatures.xaml" -ErrorAction SilentlyContinue
-
-Set-Content -Path "$scriptname" -Value ($script_content -join "`r`n") -Encoding ascii
-Write-Progress -Activity "Compiling" -Completed
-
-Update-Progress -Activity "Validating" -StatusMessage "Checking winutil.ps1 Syntax" -Percent 0
-try {
-    Get-Command -Syntax .\winutil.ps1 | Out-Null
-} catch {
-    Write-Warning "Syntax Validation for 'winutil.ps1' has failed"
-    Write-Host "$($Error[0])" -ForegroundColor Red
-    exit 1
+# Icons are one PNG per app in config\icons\<key>.png, named after the key in applications.json.
+# They ship as a single key -> base64 map, which the Install tab reads from $sync.configs.icons.
+$icons = [ordered]@{}
+Get-ChildItem config\icons -File -Filter *.png | ForEach-Object {
+    $icons[$_.BaseName] = [Convert]::ToBase64String([IO.File]::ReadAllBytes($_.FullName))
 }
-Write-Progress -Activity "Validating" -Completed
+$iconsObject = [pscustomobject]$icons
+$sync.configs["icons"] = $iconsObject
+$script += "`$sync.configs.icons = @'`r`n$($iconsObject | ConvertTo-Json)`r`n'@ | ConvertFrom-Json"
 
-if ($run) {
-    Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-    .\Winutil.ps1 $Arguments
-    break
+$xaml = Get-Content -Path xaml\inputXML.xaml -Raw
+$script += "`$inputXML = @'`r`n$xaml`r`n'@"
+
+$autounattendXml = Get-Content -Path tools\autounattend.xml -Raw
+$script += "`$WinUtilAutounattendXml = @'`r`n$autounattendXml`r`n'@"
+
+$script += Get-Content -Path scripts\main.ps1 -Raw
+
+Set-Content -Path winutil.ps1 -Value $script
+
+if ($Run) {
+    .\Winutil.ps1
 }

@@ -2,20 +2,28 @@ function Install-WinUtilWinget {
     <#
 
     .SYNOPSIS
-        Installs Winget if not already installed.
+        Installs WinGet if not already installed.
 
     .DESCRIPTION
-        installs winget if needed
+        installs winGet if needed
     #>
-    if ((Test-WinUtilPackageManager -winget) -eq "installed") {
+    param(
+        [switch]$Force
+    )
+
+    # The repair action needs Repair-WinGetPackageManager to run even when winget is detected,
+    # which is the case a broken installation presents
+    if (-not $Force -and (Test-WinUtilPackageManager -winget) -eq "installed") {
         return
     }
 
-    Write-Host "Winget is not Installed. Installing." -ForegroundColor Red
-    Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+    if ($Force) {
+        Write-Host "Repairing the WinGet installation..." -ForegroundColor Yellow
+    } else {
+        Write-Host "WinGet is not installed. Installing now..." -ForegroundColor Red
+    }
 
     Install-PackageProvider -Name NuGet -Force
-    Install-Module Microsoft.WinGet.Client -Force
-    Import-Module Microsoft.WinGet.Client
-    Repair-WinGetPackageManager
+    Install-Module -Name Microsoft.WinGet.Client -Force
+    Repair-WinGetPackageManager -AllUsers
 }

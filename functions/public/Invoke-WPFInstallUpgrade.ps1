@@ -2,35 +2,42 @@ function Invoke-WPFInstallUpgrade {
     <#
 
     .SYNOPSIS
-        Invokes the function that upgrades all installed programs
+        Upgrades every package that has an update available
+
+    .DESCRIPTION
+        Runs on the worker like any other package work, so the progress bar, the taskbar item
+        and the log report it the same way an install does.
 
     #>
-    if ($sync.ChocoRadioButton.IsChecked) {
+
+    param([string]$ManagerPreference = $sync.preferences.packagemanager)
+
+    # Queued work receives the preference selected when the user requested the upgrade.
+    if ($ManagerPreference -eq "Choco") {
+        Step-WinUtilJob -Status "Preparing Chocolatey" -State "Indeterminate"
         Install-WinUtilChoco
-        $chocoUpgradeStatus = (Start-Process "choco" -ArgumentList "upgrade all -y" -Wait -PassThru -NoNewWindow).ExitCode
-        if ($chocoUpgradeStatus -eq 0) {
-            Write-Host "Upgrade Successful"
+
+        Write-WinUtilLog -Component "Install" -Message "Upgrading all Chocolatey packages."
+        Step-WinUtilJob -Status "Upgrading all Chocolatey packages" -State "Indeterminate"
+
+        # "all" is choco's own name for every installed package, so this stays one call
+        $result = Measure-WinUtilStep -Scope "Install" -Name "choco upgrade all" -ScriptBlock {
+            Install-WinUtilProgramChoco -Action Upgrade -Programs @("all")
         }
-        else{
-            Write-Host "Error Occurred. Return Code: $chocoUpgradeStatus"
-        }
+        Complete-WinUtilPackageRun -Action "Upgrade" -Results @($result)
+        return
     }
-    else{
-        if((Test-WinUtilPackageManager -winget) -eq "not-installed") {
-            return
-        }
 
-        if(Get-WinUtilInstallerProcess -Process $global:WinGetInstall) {
-            $msg = "[Invoke-WPFInstallUpgrade] Install process is currently running. Please check for a powershell window labeled 'Winget Install'"
-            [System.Windows.MessageBox]::Show($msg, "Winutil", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Warning)
-            return
-        }
+    Step-WinUtilJob -Status "Preparing WinGet" -State "Indeterminate"
+    Install-WinUtilWinget
 
-        Update-WinUtilProgramWinget
+    Write-WinUtilLog -Component "Install" -Message "Upgrading all WinGet packages."
+    Step-WinUtilJob -Status "Upgrading all WinGet packages" -State "Indeterminate"
 
-        Write-Host "==========================================="
-        Write-Host "--           Updates started            ---"
-        Write-Host "-- You can close this window if desired ---"
-        Write-Host "==========================================="
+    # Let WinGet resolve every package against its recorded source. Parsing its localized,
+    # width-truncated table loses identifiers and source information.
+    $result = Measure-WinUtilStep -Scope "Install" -Name "winget upgrade --all" -ScriptBlock {
+        Install-WinUtilProgramWinget -Action Upgrade -Programs @("all")
     }
+    Complete-WinUtilPackageRun -Action "Upgrade" -Results @($result)
 }

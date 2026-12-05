@@ -1,49 +1,33 @@
-function Invoke-WinUtilFeatureInstall {
-    <#
+function Invoke-WinUtilFeatureInstall ($CheckBox) {
+    Write-WinUtilLog -Component "Feature" -Message "Applying feature action: $CheckBox"
 
-    .SYNOPSIS
-        Converts all the values from the tweaks.json and routes them to the appropriate function
-
-    #>
-
-    param(
-        $CheckBox
-    )
-
-    if($sync.configs.feature.$CheckBox.feature) {
-        Foreach( $feature in $sync.configs.feature.$CheckBox.feature ) {
+    $featureFailed = $false
+    if ($sync.configs.feature.$CheckBox.feature) {
+        foreach ($feature in $sync.configs.feature.$CheckBox.feature) {
+            Write-Host "Installing $feature"
+            Write-WinUtilLog -Component "Feature" -Message "Enabling Windows optional feature: $feature"
             try {
-                Write-Host "Installing $feature"
-                Enable-WindowsOptionalFeature -Online -FeatureName $feature -All -NoRestart
+                Enable-WindowsOptionalFeature -Online -FeatureName $feature -All -NoRestart -ErrorAction Stop
+                Write-WinUtilLog -Component "Feature" -Message "Enabled Windows optional feature: $feature"
             } catch {
-                if ($CheckBox.Exception.Message -like "*requires elevation*") {
-                    Write-Warning "Unable to Install $feature due to permissions. Are you running as admin?"
-                    Invoke-WPFUIThread -ScriptBlock { Set-WinUtilTaskbaritem -state "Error" }
-                } else {
-
-                    Write-Warning "Unable to Install $feature due to unhandled exception"
-                    Write-Warning $CheckBox.Exception.StackTrace
-                }
+                $featureFailed = $true
+                # A feature missing on this edition (e.g. Windows Sandbox on Home) must not
+                # abort the remaining selected features
+                Write-Warning "Unable to enable feature $feature`: $($_.Exception.Message)"
+                Write-WinUtilLog -Level "ERROR" -Component "Feature" -Message "Unable to enable feature $feature`: $($_.Exception.Message)"
             }
         }
     }
-    if($sync.configs.feature.$CheckBox.InvokeScript) {
-        Foreach( $script in $sync.configs.feature.$CheckBox.InvokeScript ) {
-            try {
-                $Scriptblock = [scriptblock]::Create($script)
 
-                Write-Host "Running Script for $CheckBox"
-                Invoke-Command $scriptblock -ErrorAction stop
-            } catch {
-                if ($CheckBox.Exception.Message -like "*requires elevation*") {
-                    Write-Warning "Unable to Install $feature due to permissions. Are you running as admin?"
-                    Invoke-WPFUIThread -ScriptBlock { Set-WinUtilTaskbaritem -state "Error" }
-                } else {
-                    Invoke-WPFUIThread -ScriptBlock { Set-WinUtilTaskbaritem -state "Error" }
-                    Write-Warning "Unable to Install $feature due to unhandled exception"
-                    Write-Warning $CheckBox.Exception.StackTrace
-                }
-            }
+    if ($featureFailed) {
+        Write-WinUtilLog -Level "WARN" -Component "Feature" -Message "Skipping dependent scripts after an optional feature failed: $CheckBox"
+    } elseif ($sync.configs.feature.$CheckBox.InvokeScript) {
+        foreach ($script in $sync.configs.feature.$CheckBox.InvokeScript) {
+            Write-Host "Running Script for $CheckBox"
+            Write-WinUtilLog -Component "Feature" -Message "Running feature script for: $CheckBox"
+            Invoke-Command -ScriptBlock ([scriptblock]::Create($script)) -ErrorAction Stop
+            Write-WinUtilLog -Component "Feature" -Message "Completed feature script for: $CheckBox"
         }
     }
+    Write-WinUtilLog -Component "Feature" -Message "Feature action completed: $CheckBox"
 }
